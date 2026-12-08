@@ -7,11 +7,17 @@ const img = require('./lib/imageops');
 const { encodePngRGB } = require('./lib/png');
 const V = require('./lib/view');
 const PS = require('./lib/ps');
+const { runAsync, tick } = require('./lib/steps');
+const { ThumbCache } = require('./lib/thumbcache');
 
 let uxp = null;
 try { uxp = require('uxp'); } catch (_) { uxp = null; }
 
 const WORK_MAX = 2560; // スポイトと変換表示に使う作業用の大きさ
+// JPEG はこの長辺を割らない範囲で縮めて読む（4000px の写真なら 1/2 の 2000px。読み込みが約 3 倍速い。
+// 表示の上限 2048 とほぼ同じで、見た目もスポイトも変わらない）
+const WORK_MIN = 1920;
+const THUMB = 112; // 並びのサムネイルの大きさ
 const RENDER_MAX_JPEG = 2048; // 変換して出すときの上限（PS の JPEG 符号化が使えるとき）
 const RENDER_MAX_PNG = 1400; // 同（無圧縮 PNG に落ちたとき。重くなりすぎないように）
 const DIRECT_MAX_BYTES = 15 * 1024 * 1024; // これより大きい元ファイルは縮小してから出す
@@ -22,9 +28,13 @@ const STORE_KEY = 'subview.state.v1';
 // ---------------------------------------------------------------- 保存
 const store = {
   get(k) { try { return localStorage.getItem(k); } catch (_) { return null; } },
-  set(k, v) { try { localStorage.setItem(k, v); } catch (_) { /* 無視 */ } },
+  set(k, v) { try { localStorage.setItem(k, v); return true; } catch (_) { return false; } }, // 入りきらないと false
   remove(k) { try { localStorage.removeItem(k); } catch (_) { /* 無視 */ } },
 };
+
+const thumbs = new ThumbCache(store);
+// サムネイルを覚えておく鍵（ファイルは持ち続けの印。キャンバスは覚えない）
+const thumbKey = (it) => (it.src === 'file' && it.token ? 'f:' + it.token : null);
 
 // ---------------------------------------------------------------- 状態
 const state = {
@@ -50,6 +60,8 @@ function save() {
     rot: it.rot, flip: it.flip, flipV: it.flipV, gray: it.gray, view: it.view, adj: it.adj,
   }));
   const index = Math.max(0, items.findIndex((x) => cur() && x.token === cur().token));
+  thumbs.keep(state.items.map(thumbKey)); // 並びから外したもののサムネイルは捨てる
+  thumbs.flush();
   store.set(STORE_KEY, JSON.stringify({
     items, index, radius: state.radius, swatches: state.swatches,
   }));
@@ -79,6 +91,18 @@ const idle = () => new Promise((r) => setTimeout(r, 16));
 const mimeOf = (bytes) => (img.sniff(bytes) === 'png' ? 'image/png' : 'image/jpeg');
 const dataUrl = (bytes) => `data:${mimeOf(bytes)};base64,${img.base64(bytes)}`;
 
+// ---- 重い処理の順番
+// 復号などは区切りながら進める（lib/steps.js）。その間に画面の操作が通る。
+// 裏の仕事（先読み・サムネイル）は、手前の仕事（いま見ている画像・スポイト）が走っている間は止まって待つ。
+// 裏で読み始めたものを手前が欲しくなったら、その仕事を手前に格上げする（promote）
+let fgRunning = 0;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+function newTask(bg) { const t = { bg }; if (!bg) fgRunning++; return t; }
+function endTask(t) { if (!t.bg) fgRunning--; t.done = true; }
+function promote(t) { if (t && t.bg && !t.done) { t.bg = false; fgRunning++; } }
+const pauser = (t) => async () => { await tick(); while (t.bg && fgRunning > 0) await sleep(16); };
+async function dataUrlAsync(bytes, t) { return `data:${mimeOf(bytes)};base64,${await runAsync(img.base64Steps(bytes), pauser(t))}`; }
+
 async function encodeForDisplay(rgb) {
   if (PS.available()) {
     try { return 'data:image/jpeg;base64,' + (await PS.encodeJpegBase64(rgb.data, rgb.width, rgb.height)); } catch (_) { /* PNG へ */ }
@@ -99,10 +123,11 @@ async function readBytes(it) {
 }
 
 // 表示に要るもの（元の大きさと、出せる絵）をそろえる
-async function ensureShown(it) {
+async function ensureShown(it, { bg = false } = {}) {
   const r = rtOf(it);
-  if (r.srcUrl || r.work || r.error) return r;
-  if (r.loading) return r.loading;
+  if (r.srcUrl || r.work || r.cap || r.error) return r;
+  if (r.loading) { if (!bg) promote(r.loadTask); return r.loading; }
+  const task = (r.loadTask = newTask(bg));
   r.loading = (async () => {
     try {
       if (it.src === 'canvas') {
@@ -114,37 +139,52 @@ async function ensureShown(it) {
       if (p.type !== 'png' && p.type !== 'jpeg') throw new Error(p.type === 'psd' ? 'PSD は直接読めません（PNG か JPEG に書き出してください）' : 'PNG・JPEG 以外は読めません');
       r.bytes = bytes;
       r.W = p.width; r.H = p.height;
-      if (bytes.length <= DIRECT_MAX_BYTES) r.srcUrl = dataUrl(bytes);
-      else await ensureWork(it); // 大きすぎるものは縮小して出す
+      if (bytes.length <= DIRECT_MAX_BYTES) r.srcUrl = await dataUrlAsync(bytes, task);
+      else await ensureWork(it, { bg: task.bg }); // 大きすぎるものは縮小して出す
       return r;
     } catch (e) {
       r.error = e.message || String(e);
       return r;
     } finally {
       r.loading = null;
+      r.loadTask = null;
+      endTask(task);
     }
   })();
   return r.loading;
 }
 
 // スポイトと変換表示に使う画素（復号は重いので必要になってから・裏で）
-async function ensureWork(it) {
+// bg: 裏の仕事（先読み）。手前の仕事が走っている間は止まって待つ
+async function ensureWork(it, { bg = false } = {}) {
   const r = rtOf(it);
   if (r.work) return r.work;
-  if (r.decoding) return r.decoding;
-  r.decoding = (async () => {
+  if (r.decoding) { if (!bg) promote(r.decodeTask); return r.decoding; }
+  const task = (r.decodeTask = newTask(bg));
+  const p = (r.decoding = (async () => {
     await idle();
-    if (it.src === 'canvas') { await captureInto(it); return r.work; }
+    if (it.src === 'canvas') {
+      // 写したままの並びを RGBA に直す（区切りながら）。途中で写し直したら、古いほうは使わない
+      if (!r.cap) await captureInto(it);
+      const cap = r.cap;
+      const work = await runAsync(img.chunkyToRgbaSteps(cap), pauser(task));
+      if (r.cap !== cap) return work;
+      r.work = work;
+      if (!r.thumbUrl || r.thumbCached) makeThumb(it).catch(() => {});
+      return work;
+    }
     const bytes = r.bytes || (await readBytes(it));
-    const full = img.decodeImage(bytes);
-    r.work = img.downscale(full, WORK_MAX);
-    if (!r.W) { r.W = full.width; r.H = full.height; }
+    const pause = pauser(task);
+    const full = await runAsync(img.decodeImageSteps(bytes, { minLong: WORK_MIN }), pause);
+    r.work = await runAsync(img.downscaleSteps(full, WORK_MAX), pause);
+    if (!r.W) { r.W = full.srcWidth || full.width; r.H = full.srcHeight || full.height; }
     r.bytes = null; // 元のバイト列は持ち続けない（画素を捨てたら読み直す）
     trimWork(it);
-    if (!r.thumbUrl) makeThumb(it).catch(() => {});
+    // 覚えていたサムネイルは古いかもしれない（元のファイルが書き換わった）ので、画素があるうちに作り直す
+    if (!r.thumbUrl || r.thumbCached) makeThumb(it).catch(() => {});
     return r.work;
-  })();
-  try { return await r.decoding; } finally { r.decoding = null; }
+  })());
+  try { return await p; } finally { if (r.decoding === p) { r.decoding = null; r.decodeTask = null; } endTask(task); }
 }
 
 // 手前と前後だけ画素を持ち、ほかは捨てる（メモリを食わないように）
@@ -172,14 +212,20 @@ async function fillThumbs() {
       if (!it) break;
       const r = rtOf(it);
       try {
-        if (r.work) {
+        if (useCachedThumb(it, r)) { /* 覚えていたものを出す */ }
+        else if (r.work) {
           await makeThumb(it);
         } else if (it.src === 'file') {
+          // サムネイルは小さく読めば足りる（JPEG は 1/8 で読める。元の大きさで読むより約 10 倍速い）
           const bytes = await readBytes(it);
-          await idle();
-          const t = img.downscale(img.decodeImage(bytes), 112);
-          r.thumbUrl = await encodeForDisplay(img.renderRGB(t, { bg: [38, 38, 38] }));
-          r.thumbW = t.width; r.thumbH = t.height;
+          const task = newTask(true);
+          try {
+            const pause = pauser(task);
+            const full = await runAsync(img.decodeImageSteps(bytes, { minLong: THUMB }), pause);
+            const t = await runAsync(img.downscaleSteps(full, THUMB), pause);
+            if (!r.W) { r.W = full.srcWidth || full.width; r.H = full.srcHeight || full.height; }
+            setThumb(it, r, await encodeForDisplay(img.renderRGB(t, { bg: [38, 38, 38] })), t.width, t.height);
+          } finally { endTask(task); }
         } else {
           r.thumbFailed = true;
         }
@@ -187,30 +233,58 @@ async function fillThumbs() {
       drawStrip();
       await idle();
     }
-  } finally { thumbRunning = false; }
+  } finally {
+    thumbRunning = false;
+    thumbs.flush();
+  }
+}
+
+function setThumb(it, r, url, w, h) {
+  r.thumbUrl = url; r.thumbW = w; r.thumbH = h; r.thumbCached = false;
+  if (state.items.includes(it)) thumbs.put(thumbKey(it), { url, w, h }); // 外したものは覚えない
+}
+// 前に作って覚えていたサムネイルがあれば使う（起動のたびに全部を読み直さない）
+function useCachedThumb(it, r) {
+  if (r.thumbUrl) return true;
+  const c = thumbs.get(thumbKey(it));
+  if (!c) return false;
+  r.thumbUrl = c.url; r.thumbW = c.w; r.thumbH = c.h; r.thumbCached = true;
+  return true;
 }
 
 async function makeThumb(it) {
   const r = rtOf(it);
-  if (r.thumbUrl || !r.work) return;
-  const t = img.downscale(r.work, 112);
-  r.thumbUrl = await encodeForDisplay(img.renderRGB(t, { bg: [38, 38, 38] }));
-  r.thumbW = t.width; r.thumbH = t.height;
-  drawStrip();
+  if ((r.thumbUrl && !r.thumbCached) || !r.work) return;
+  const task = newTask(true);
+  try {
+    const t = await runAsync(img.downscaleSteps(r.work, THUMB), pauser(task));
+    const url = await encodeForDisplay(img.renderRGB(t, { bg: [38, 38, 38] }));
+    if (r.thumbUrl !== url) { setThumb(it, r, url, t.width, t.height); thumbs.flush(); drawStrip(); }
+    else r.thumbCached = false;
+  } finally { endTask(task); }
 }
 
+// キャンバスを写す。追従で描くたびに呼ばれるので、ここは速さが要る:
+// - 大きさは表示の上限（2048）で受け取る（縮めるのは Photoshop。JS で縮め直さない）
+// - そのままの表示（回転・反転・白黒・調整なし）は、受け取った RGB をそのまま Photoshop の JPEG 符号化に渡す
+//   （JS で画素を 1 つも回さない）
+// - スポイト用の RGBA（r.work）は、出した後に裏で作る（ensureWork）
 async function captureInto(it) {
   const r = rtOf(it);
-  const cap = await PS.captureDocument(it.docId, WORK_MAX);
+  const cap = await PS.captureDocument(it.docId, renderMax());
   it.docId = cap.id;
   it.name = cap.name;
-  r.work = cap;
+  r.cap = cap;
+  r.work = null;
   r.W = cap.fullWidth || cap.width; r.H = cap.fullHeight || cap.height;
   r.srcUrl = null;
+  if (cap.components === 3 && PS.available()) {
+    try { r.srcUrl = 'data:image/jpeg;base64,' + (await PS.encodeJpegBase64(cap.raw, cap.width, cap.height)); } catch (_) { r.srcUrl = null; }
+  }
   r.renderKey = null; r.renderUrl = null;
-  r.thumbUrl = null; r.thumbFailed = false;
+  r.thumbCached = !!r.thumbUrl; // 前のサムネイルは作り直すまで出しておく（並びがちらつかないように）
+  r.thumbFailed = false;
   r.error = null;
-  makeThumb(it).catch(() => {});
 }
 
 // ---------------------------------------------------------------- 表示
@@ -221,14 +295,14 @@ const plain = (it) => !it.rot && !it.flip && !it.flipV && !it.gray && !adjKey(it
 
 // quick は角度のつまみを動かしている間。小さく描いて手に付いてくるようにし、離したら描き直す
 // （2048px を斜めに描くと 1 回に数百ミリ秒かかり、つまみが止まって見える）
-async function displayUrl(it, quick = false) {
+async function displayUrl(it, quick = false, { bg = false } = {}) {
   const r = rtOf(it);
   if (plain(it) && r.srcUrl) return r.srcUrl;
   const key = variantKey(it);
   if (r.renderUrl && r.renderKey === key) return r.renderUrl;
   if (quick && r.quickUrl && r.quickKey === key) return r.quickUrl;
-  const work = await ensureWork(it);
-  const src = img.downscale(work, quick ? QUICK_MAX : renderMax());
+  const work = await ensureWork(it, { bg });
+  const src = quick ? img.downscale(work, QUICK_MAX) : await runAsync(img.downscaleSteps(work, renderMax()), bg ? pauser({ bg: true }) : tick);
   const rgb = img.renderRGB(src, { rot: it.rot, flip: it.flip, flipV: it.flipV, gray: it.gray, adj: it.adj, bg: [38, 38, 38] });
   const url = await encodeForDisplay(rgb);
   if (quick) { r.quickUrl = url; r.quickKey = key; } else { r.renderUrl = url; r.renderKey = key; }
@@ -315,14 +389,14 @@ let prefetchTimer = null;
 function prefetch() {
   clearTimeout(prefetchTimer);
   prefetchTimer = setTimeout(async () => {
+    // 手前の画像の画素を先に（スポイトを最初の 1 回から待たせない）。裏の仕事として。拾いに来たら格上げされる
+    const now = cur();
+    if (now) await ensureWork(now, { bg: true }).catch(() => {});
     for (const d of [1, -1, 2]) {
       const it = state.items[state.index + d];
       if (!it || it.src === 'canvas') continue;
-      try { await ensureShown(it); if (!plain(it)) await displayUrl(it); else await ensureWork(it); } catch (_) { /* 無視 */ }
+      try { await ensureShown(it, { bg: true }); if (!plain(it)) await displayUrl(it, false, { bg: true }); else await ensureWork(it, { bg: true }); } catch (_) { /* 無視 */ }
     }
-    // 手前の画像の画素も用意しておく（スポイトを最初の 1 回から待たせない）
-    const it = cur();
-    if (it) ensureWork(it).catch(() => {});
   }, 250);
 }
 
@@ -359,8 +433,9 @@ function drawStrip() {
     const cell = document.createElement('div');
     cell.className = 'cell' + (i === state.index ? ' current' : '') + (marked.has(it.uid) ? ' marked' : '') + (it.uid === dragUid ? ' dragging' : '');
     cell.setAttribute('data-i', String(i));
-    const r = rt.get(it.uid);
-    const url = r && (r.thumbUrl || null);
+    const r = rtOf(it);
+    useCachedThumb(it, r); // 覚えていたサムネイルはすぐ出す
+    const url = r.thumbUrl || null;
     if (url) {
       const im = document.createElement('img');
       im.setAttribute('draggable', 'false');
@@ -648,12 +723,16 @@ async function addCanvas() {
   say('キャンバスを写しました。「追従」が点いている間は描くたびに写し直します。反転・明度で狂いと値を確かめられます', 7000);
 }
 
+// 描き終えてから写し直すまでの間。続けて描いている間（斜線を重ねるなど）は知らせのたびに延ばすので、
+// 描き終えるまでは写さない。写す処理が軽くなった（Photoshop を待たせない）ので短くしてある（前は 900）
+const FOLLOW_WAIT = 250;
+const FOLLOW_RETRY = 400; // Photoshop が手を離せなかったとき
 let followTimer = null, followBusy = false, followAgain = false;
 function onPsChange() {
   const it = cur();
   if (!it || it.src !== 'canvas' || !it.follow || !panelVisible) return;
   clearTimeout(followTimer);
-  followTimer = setTimeout(refollow, 900); // 描いている最中に何度も写さない
+  followTimer = setTimeout(refollow, FOLLOW_WAIT);
 }
 async function refollow() {
   const it = cur();
@@ -662,15 +741,20 @@ async function refollow() {
   followBusy = true;
   try {
     await captureInto(it);
+    // 前の写しから RGBA を作っている途中なら、それには合流させない（古い画素で拾わないように）
+    const r = rtOf(it);
+    r.decoding = null; r.decodeTask = null;
     if (cur() === it) {
       const url = await displayUrl(it);
       $('img').setAttribute('src', url);
       $('img').style.display = 'block';
       place();
     }
+    // スポイト用の画素とサムネイルは裏で（拾いに来たら格上げされる）
+    ensureWork(it, { bg: true }).catch(() => {});
   } catch (e) {
     // 描画中など Photoshop が手を離せないときは少し後でもう一度
-    if (/modal|busy|モーダル/i.test(String(e && e.message))) { followTimer = setTimeout(refollow, 1500); }
+    if (/modal|busy|モーダル/i.test(String(e && e.message))) { followTimer = setTimeout(refollow, FOLLOW_RETRY); }
   } finally {
     followBusy = false;
     if (followAgain) { followAgain = false; onPsChange(); }

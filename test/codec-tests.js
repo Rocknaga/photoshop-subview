@@ -4,6 +4,8 @@ const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
 const assert = require('assert');
+const { decodeImageSteps, downscaleSteps, base64Steps, chunkyToRgbaSteps } = require('../lib/imageops');
+const { runSync, runAsync } = require('../lib/steps');
 const { activeAdj, decodeImage, downscale, renderRGB, viewToSource, sourceToView, orientedSize, sampleColor, base64, toHex, lightness } = require('../lib/imageops');
 const { encodePngRGB, decodePng } = require('../lib/png');
 const { inflateRaw } = require('../lib/inflate');
@@ -280,5 +282,93 @@ test('base64: Buffer と一致（端数 0/1/2）', () => {
   }
 });
 
-console.log(`\ncodec: ${pass} ok / ${fail} NG`);
-process.exitCode = fail ? 1 : 0;
+// ---- 縮めて読む（JPEG）。見本は Pillow（libjpeg）の縮小復号（Image.draft）で作った fixtures/scaled/*.rgba
+for (const f of fs.readdirSync(FX).filter((f) => /\.jpg$/.test(f))) {
+  test(`縮めて読む ${f}（1/2・1/4・1/8 が libjpeg の縮小復号と合う）`, () => {
+    const bytes = new Uint8Array(fs.readFileSync(path.join(FX, f)));
+    for (const sc of [2, 4, 8]) {
+      const img = decodeImage(bytes, { scale: sc });
+      const ref = new Uint8Array(fs.readFileSync(path.join(FX, 'scaled', `${f}.s${sc}.rgba`)));
+      assert.strictEqual(img.width, Math.ceil(203 / sc), `1/${sc} の幅`);
+      assert.strictEqual(img.height, Math.ceil(157 / sc), `1/${sc} の高さ`);
+      assert.strictEqual(img.data.length, ref.length);
+      assert.strictEqual(img.srcWidth, 203, '元の大きさも返す');
+      assert.strictEqual(img.srcHeight, 157);
+      let sum = 0;
+      for (let i = 0; i < ref.length; i++) sum += Math.abs(ref[i] - img.data[i]);
+      // 縮小の逆 DCT の解きかたが libjpeg と違うので輪郭は少しずれる。平均で見る（色差が間引かれたものも 2.5 以下）
+      assert.ok(sum / ref.length <= 3, `1/${sc} の平均差 ${(sum / ref.length).toFixed(2)}`);
+    }
+  });
+}
+
+test('縮めて読む: minLong を割らない範囲でいちばん小さく読む。PNG はいつも元の大きさ', () => {
+  const jpg = new Uint8Array(fs.readFileSync(path.join(FX, 'base.jpg')));
+  const w = (o) => decodeImage(jpg, o).width;
+  assert.strictEqual(w(), 203, '指定なしは元の大きさ');
+  assert.strictEqual(w({ minLong: 200 }), 203, '1/2 だと 102 で割るので元の大きさ');
+  assert.strictEqual(w({ minLong: 100 }), 102, '1/2');
+  assert.strictEqual(w({ minLong: 26 }), 51, '203/8 = 25.4 は 26 を割るので 1/4');
+  assert.strictEqual(w({ minLong: 25 }), 26, '1/8');
+  const png = decodeImage(new Uint8Array(fs.readFileSync(path.join(FX, 'pal.png'))), { minLong: 10 });
+  assert.strictEqual(png.width, 203);
+  assert.strictEqual(png.srcWidth, 203);
+});
+
+test('区切って進める形（steps）を一気に走らせても、前と同じ結果', () => {
+  for (const f of ['base.jpg', 'prog.jpg', 'pal.png', 'gray16.png']) {
+    const bytes = new Uint8Array(fs.readFileSync(path.join(FX, f)));
+    assert.deepStrictEqual(runSync(decodeImageSteps(bytes)).data, decodeImage(bytes).data, f);
+  }
+});
+
+test('キャンバスの写し（RGB・RGBA・グレー・グレー＋透明）を作業用の RGBA にする', () => {
+  const cases = [
+    [3, [10, 20, 30, 40, 50, 60], [10, 20, 30, 255, 40, 50, 60, 255]],
+    [4, [10, 20, 30, 128, 40, 50, 60, 0], [10, 20, 30, 128, 40, 50, 60, 0]],
+    [1, [7, 9], [7, 7, 7, 255, 9, 9, 9, 255]],
+    [2, [7, 100, 9, 200], [7, 7, 7, 100, 9, 9, 9, 200]],
+  ];
+  for (const [c, raw, want] of cases) {
+    const r = runSync(chunkyToRgbaSteps({ raw: new Uint8Array(raw), width: 2, height: 1, components: c }));
+    assert.deepStrictEqual(Array.from(r.data), want, `${c} 成分`);
+    assert.strictEqual(r.width, 2);
+  }
+  // 区切りながらでも同じ（大きいもの）
+  const w = 300, h = 200, raw = new Uint8Array(w * h * 3).map((_, i) => (i * 7) & 255);
+  let yields = 0;
+  const g = chunkyToRgbaSteps({ raw, width: w, height: h, components: 3 });
+  let r; for (;;) { r = g.next(); if (r.done) break; yields++; }
+  assert.ok(yields > 0, '途中で手を離す');
+  const last = w * h - 1;
+  assert.deepStrictEqual(Array.from(r.value.data.subarray(last * 4, last * 4 + 4)), [...raw.subarray(last * 3, last * 3 + 3), 255], '最後の画素');
+});
+
+// ---- 区切りながら進める（runAsync）。途中で手を離しても（pause）結果は同じ
+(async () => {
+  const atest = async (name, fn) => {
+    try { await fn(); pass++; console.log('  ok', name); }
+    catch (e) { fail++; console.log('  NG', name, '\n    ', e.message); }
+  };
+  await atest('区切りながら読んでも同じ結果になり、途中で何度も手を離す（その間に画面の操作が通る）', async () => {
+    let pauses = 0;
+    const pause = async () => { pauses++; await new Promise((r) => setImmediate(r)); };
+    for (const f of ['base.jpg', 'prog.jpg', 'rst.jpg', 'cmyk.jpg', 'pal.png', 'gray16.png']) {
+      const bytes = new Uint8Array(fs.readFileSync(path.join(FX, f)));
+      const before = pauses;
+      const a = await runAsync(decodeImageSteps(bytes, { minLong: 60 }), pause, 0);
+      assert.deepStrictEqual(a.data, decodeImage(bytes, { minLong: 60 }).data, f);
+      assert.ok(pauses > before, `${f} で手を離していない`);
+    }
+    const big = decodeImage(new Uint8Array(fs.readFileSync(path.join(FX, 'base.jpg'))));
+    assert.deepStrictEqual((await runAsync(downscaleSteps(big, 50), pause, 0)).data, downscale(big, 50).data, '縮小');
+    const b = new Uint8Array(100000).map((_, i) => (i * 31) & 255);
+    assert.strictEqual(await runAsync(base64Steps(b), pause, 0), Buffer.from(b).toString('base64'), 'base64');
+  });
+  await atest('区切りながら読むときも、壊れたファイルは分かる言葉で失敗する', async () => {
+    await assert.rejects(runAsync(decodeImageSteps(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]))), /JPEG/);
+    await assert.rejects(runAsync(decodeImageSteps(new Uint8Array([1, 2, 3, 4]))), /読めません/);
+  });
+  console.log(`\ncodec: ${pass} ok / ${fail} NG`);
+  process.exitCode = fail ? 1 : 0;
+})();

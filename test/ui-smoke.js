@@ -15,7 +15,7 @@ const ROOT = path.join(__dirname, '..');
 
 // ---- CommonJS を 1 本にまとめる（UXP の require の代わり）
 function bundle() {
-  const files = ['lib/inflate.js', 'lib/png.js', 'lib/jpeg.js', 'lib/imageops.js', 'lib/view.js', 'lib/ps.js', 'main.js'];
+  const files = ['lib/inflate.js', 'lib/png.js', 'lib/jpeg.js', 'lib/imageops.js', 'lib/view.js', 'lib/steps.js', 'lib/thumbcache.js', 'lib/ps.js', 'main.js'];
   let out = 'var __mods = {}, __cache = {};\n';
   for (const f of files) {
     const id = './' + f.replace(/\.js$/, '');
@@ -93,13 +93,28 @@ async function test(name, fn) {
       get activeDocument() { return { id: 7, title: 'ラフ.psd', width: 800, height: 400 }; },
       get documents() { return [this.activeDocument]; },
     },
-    core: { executeAsModal: async (fn) => { window.__log.push('modal'); return fn({}); } },
+    core: {
+      executeAsModal: async (fn) => { window.__log.push('modal'); window.__inModal = true; try { return await fn({}); } finally { window.__inModal = false; } },
+    },
     imaging: {
       getPixels: async (opt) => {
+        // __needModal: executeAsModal の中でしか読めない版のふり
+        if (window.__needModal && !window.__inModal) throw new Error('getPixels requires modal scope');
         window.__log.push('getPixels:' + JSON.stringify(opt.targetSize || null));
         const w = 80, h = 40, d = new Uint8Array(w * h * 3);
         for (let i = 0; i < w * h; i++) { const x = i % w; const c = x < 40 ? window.__canvasColor : [0, 0, 0]; d.set(c, i * 3); }
         return { imageData: { width: w, height: h, components: 3, getData: async () => d, dispose() {} } };
+      },
+      // Photoshop の JPEG 符号化の代わり（色を正確に確かめたいので中身は PNG。img は中身を見て出す）。
+      // ブラウザで PNG にするのは遅いので、小さいもの（キャンバスの写し）だけ。大きいものは今まで通り PNG の道へ
+      createImageDataFromBuffer: async (buf, o) => { if (o.width * o.height > 40000) throw new Error('テストでは大きいものは符号化しない'); return { buf, ...o, dispose() {} }; },
+      encodeImageData: async ({ imageData: { buf, width, height, components } }) => {
+        window.__log.push('encode');
+        const c = document.createElement('canvas'); c.width = width; c.height = height;
+        const ctx = c.getContext('2d'), id = ctx.createImageData(width, height);
+        for (let i = 0; i < width * height; i++) { for (let k = 0; k < 3; k++) id.data[i * 4 + k] = buf[i * components + k]; id.data[i * 4 + 3] = 255; }
+        ctx.putImageData(id, 0, 0);
+        return c.toDataURL('image/png').split(',')[1];
       },
     },
     action: { addNotificationListener: (evs, fn) => { window.__notify = fn; }, removeNotificationListener() {} },
@@ -599,18 +614,33 @@ async function test(name, fn) {
     await page.keyboard.up('Alt');
     await page.waitForFunction(() => window.__ps.app._fg[0] === 250);
     // 書類が変わった知らせ → しばらくして写し直す
-    await page.evaluate(() => { window.__canvasColor = [0, 255, 255]; window.__notify('historyStateChanged'); window.__notify('historyStateChanged'); });
+    const before = await page.getAttribute('#img', 'src');
+    const t0 = await page.evaluate(() => { window.__canvasColor = [0, 255, 255]; window.__notify('historyStateChanged'); window.__notify('historyStateChanged'); return performance.now(); });
     await page.waitForFunction((n) => window.__log.filter((x) => x.startsWith('getPixels')).length === n + 1, logs, { timeout: 4000 });
+    // 描き終えてから絵が替わるまで（前は 0.9 秒待ってから写していた）
+    const lag = await page.evaluate(([t, b]) => new Promise((res) => { const im = document.getElementById('img'); (function w() { if (im.getAttribute('src') !== b) res(performance.now() - t); else requestAnimationFrame(w); })(); }), [t0, before]);
+    assert.ok(lag < 600, `写し直しまで ${Math.round(lag)}ms`);
+    assert.ok(await page.evaluate(() => { const l = window.__log; const i = l.lastIndexOf(l.filter((x) => x.startsWith('getPixels')).pop()); return l[i - 1] !== 'modal'; }), '読むだけなので Photoshop を待たせない（executeAsModal の外）');
     await page.waitForTimeout(300);
     await page.keyboard.down('Alt');
     await page.mouse.click(b.x + b.width * 0.2, b.y + b.height * 0.5);
     await page.keyboard.up('Alt');
     await page.waitForFunction(() => window.__ps.app._fg[1] === 255);
+    // executeAsModal の外では読めない版なら、中で読み直す（写し直しは止まらない）
+    const n2 = await page.evaluate(() => { window.__needModal = true; window.__canvasColor = [255, 0, 255]; window.__notify('historyStateChanged'); return window.__log.filter((x) => x.startsWith('getPixels')).length; });
+    await page.waitForFunction((n) => window.__log.filter((x) => x.startsWith('getPixels')).length === n + 1, n2, { timeout: 4000 });
+    assert.strictEqual(await page.evaluate(() => { const l = window.__log; return l[l.lastIndexOf(l.filter((x) => x.startsWith('getPixels')).pop()) - 1]; }), 'modal');
+    await page.waitForTimeout(300);
+    await page.keyboard.down('Alt');
+    await page.mouse.click(b.x + b.width * 0.2, b.y + b.height * 0.5);
+    await page.keyboard.up('Alt');
+    await page.waitForFunction(() => window.__ps.app._fg[1] === 0 && window.__ps.app._fg[2] === 255);
+    const logs2 = await page.evaluate(() => window.__log.filter((x) => x.startsWith('getPixels')).length);
     // 追従を切ると写し直さない
     await page.click('#follow');
     await page.evaluate(() => window.__notify('historyStateChanged'));
     await page.waitForTimeout(1300);
-    assert.strictEqual(await page.evaluate(() => window.__log.filter((x) => x.startsWith('getPixels')).length), logs + 1);
+    assert.strictEqual(await page.evaluate(() => window.__log.filter((x) => x.startsWith('getPixels')).length), logs2);
   });
 
 
@@ -631,9 +661,13 @@ async function test(name, fn) {
     await page.click('#adjBtn');
     await waitShown();
     await page.waitForTimeout(700);
+    const allThumbs = () => document.querySelectorAll('#strip .cell img').length === document.querySelectorAll('#strip .cell').length;
+    await page.waitForFunction(allThumbs, null, { timeout: 8000 });
     const sw = await page.locator('#swatches .sw').count();
     await page.reload();
     await page.waitForFunction(() => document.getElementById('pos').textContent !== '0 / 0');
+    // 覚えておいたサムネイルは、開き直した最初の描画から出る（読み込み直さない）
+    assert.ok(await page.evaluate(allThumbs), '開き直した直後からサムネイルが出る');
     assert.strictEqual(await text('#pos'), '1 / 3');
     await waitShown();
     assert.strictEqual(await page.locator('#flip[selected]').count(), 1);
@@ -689,6 +723,40 @@ async function test(name, fn) {
   await page.setViewportSize({ width: 320, height: 620 });
   await page.waitForTimeout(400);
   await page.screenshot({ path: path.join(require('os').tmpdir(), 'subview-panel.png') });
+
+  await test('大きな画像を足して送っても、パネルが固まらない（読み込みは区切りながら・裏で）', async () => {
+    // 2400×1800 の PNG。まとめて読むと 1 回に数百ミリ秒かかる大きさ（前は読み込みのあいだ操作を受け付けなかった）
+    const big = png(2400, 1800, (x, y) => [(x * 7 + y * 3 + ((x * y) % 13) * 9) & 255, (x ^ y) & 255, (y * 5 + (x % 7) * 11) & 255]);
+    // Photoshop ではファイルはバイト列で届く。ここでも数の配列ではなく Uint8Array で渡す（大きな数の配列は、掃除（GC）が長くなって測る邪魔をする）
+    await page.evaluate((b64) => {
+      const bin = atob(b64);
+      const a = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i);
+      window.__files['big1.png'] = a; window.__files['big2.png'] = a.slice(); window.__files['big3.png'] = a.slice();
+      window.__pick = ['big1.png', 'big2.png', 'big3.png'];
+    }, big.toString('base64'));
+    await page.evaluate(() => {
+      window.__long = [];
+      new PerformanceObserver((l) => { for (const e of l.getEntries()) window.__long.push(Math.round(e.duration)); }).observe({ entryTypes: ['longtask'] });
+    });
+    await page.click('#addFile');
+    await waitShown();
+    await page.click('#stage', { position: { x: 5, y: 5 } });
+    await page.keyboard.press('ArrowRight');
+    await page.waitForTimeout(300);
+    // 読み込みの最中でも、ボタンはすぐ効く（固まっていると押した後の描き替えが遅れる）
+    const t0 = Date.now();
+    await page.click('#flip');
+    await page.waitForFunction(() => document.querySelector('#flip[selected]'));
+    const lag = Date.now() - t0;
+    await page.keyboard.press('ArrowRight');
+    await page.waitForTimeout(3000);
+    const long = await page.evaluate(() => window.__long);
+    console.log(`     (固まった時間 ms: [${long.join(', ')}]・ボタンの反応 ${lag}ms)`);
+    // 区切りは約 12 ミリ秒。画像を出す・表示用に詰めるなどの残りがあっても 150ms を超えない
+    assert.ok(Math.max(0, ...long) < 150, `いちばん長く固まった時間 ${Math.max(...long)}ms`);
+    assert.ok(lag < 500, `ボタンの反応 ${lag}ms`);
+  });
   await browser.close();
   console.log(`\nui: ${pass} ok / ${fail} NG`);
   process.exitCode = fail ? 1 : 0;
